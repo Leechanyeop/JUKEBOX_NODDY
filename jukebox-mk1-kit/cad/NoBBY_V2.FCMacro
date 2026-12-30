@@ -1,0 +1,566 @@
+"""NoBBY V2 reference-based mechanical assembly. Millimetres, front = -Y."""
+
+from math import cos, pi, sin
+from pathlib import Path
+
+import FreeCAD as App
+import Import
+import Part
+
+V = App.Vector
+X, Y, Z = V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)
+doc = App.newDocument("NoBBY_V2")
+out = Path(__file__).resolve().parent
+
+black = (0.12, 0.13, 0.15)
+gunmetal = (0.25, 0.27, 0.30)
+silver = (0.63, 0.66, 0.70)
+gold = (0.83, 0.57, 0.22)
+lens = (0.07, 0.08, 0.10)
+red = (1.0, 0.06, 0.07)
+rubber = (0.16, 0.17, 0.19)
+colors = {}
+
+
+def box(x, y, z, w, d, h):
+    return Part.makeBox(w, d, h, V(x, y, z))
+
+
+def cyl(radius, length, origin, axis):
+    return Part.makeCylinder(radius, length, V(*origin), axis)
+
+
+def ring(outer, inner, length, origin, axis):
+    return cyl(outer, length, origin, axis).cut(cyl(inner, length, origin, axis))
+
+
+def xz_plate(points, y, thickness):
+    vertices = [V(x, y, z) for x, z in points]
+    return Part.Face(Part.makePolygon(vertices + vertices[:1])).extrude(Y * thickness)
+
+
+def yz_plate(points, x, thickness):
+    vertices = [V(x, y, z) for y, z in points]
+    return Part.Face(Part.makePolygon(vertices + vertices[:1])).extrude(X * thickness)
+
+
+def xz_hole(shape, x, z, y, radius, length):
+    return shape.cut(cyl(radius, length, (x, y, z), Y))
+
+
+def yz_hole(shape, y, z, x, radius, length):
+    return shape.cut(cyl(radius, length, (x, y, z), X))
+
+
+def add(group, name, shape, color):
+    if not shape.Solids or not shape.isValid():
+        raise ValueError(f"Invalid solid: {name}")
+    obj = doc.addObject("Part::Feature", name)
+    group.addObject(obj)
+    if group.Name == 'Skull':
+        shape.translate(V(0, 0, 21))
+    obj.Shape = shape
+    colors[obj.Name] = color
+    if App.GuiUp:
+        obj.ViewObject.ShapeColor = color
+    return obj
+
+
+def group(name, parent=None):
+    result = doc.addObject("App::Part", name)
+    if parent is not None:
+        parent.addObject(result)
+    return result
+
+
+def ellipse_wire(rx, ry, cy, z):
+    return Part.Wire([Part.Ellipse(V(0, cy, z), rx, ry).toShape()])
+
+
+def ellipse_disk(rx, ry, cy, z, h):
+    return Part.Face(ellipse_wire(rx, ry, cy, z)).extrude(Z * h)
+
+
+steel = (0.47, 0.50, 0.55)
+iron = (0.19, 0.20, 0.22)
+brass = (0.73, 0.39, 0.13)
+ivory = (0.86, 0.84, 0.74)
+cable_colors = [red, (0.08, 0.32, 0.62), (0.05, 0.39, 0.26), black]
+
+
+def rounded(solid, radius, along=None):
+    edges = solid.Edges
+    if along is not None:
+        edges = [e for e in edges if abs(e.tangentAt(0).dot(along)) > 0.999]
+    return solid.makeFillet(radius, edges)
+
+
+def tube(points, radius):
+    curve = Part.BSplineCurve()
+    curve.interpolate([V(*p) for p in points])
+    spine = Part.Wire([curve.toShape()])
+    section = Part.Wire([Part.makeCircle(radius, V(*points[0]), curve.tangent(curve.FirstParameter)[0])])
+    return spine.makePipeShell([section], True, False)
+
+
+def fastener(parent, name, pt, direction, radius=3.6):
+    # Socket head and washer, with the bottom of the washer on the mating plane.
+    depth = radius * 0.74
+    head = rounded(cyl(radius, depth, (0, 0, 0.5), Z), 0.28)
+    corners = [V(radius * 0.53 * cos(i*pi/3), radius * 0.53 * sin(i*pi/3), depth*0.52)
+               for i in range(6)]
+    socket = Part.Face(Part.makePolygon(corners + corners[:1])).extrude(Z * depth)
+    screw = head.cut(socket).fuse(cyl(radius * 1.23, 0.5, (0, 0, 0), Z))
+    screw.Placement = App.Placement(V(*pt), App.Rotation(Z, direction))
+    add(parent, name, screw, silver)
+
+
+def rail(parent, name, center, direction, length):
+    # Nominal 20-series section with undercut T slots on all four faces.
+    corner = [(10, -10), (10, -3), (8, -3), (8, -6), (7, -6),
+              (4, -3), (4, 3), (7, 6), (8, 6), (8, 3), (10, 3)]
+    points = []
+    for i in range(4):
+        turn = App.Rotation(Z, 90*i)
+        points.extend(turn.multVec(V(x, y, 0)) for x, y in corner)
+    profile = Part.Face(Part.makePolygon(points + points[:1])).extrude(Z*length)
+    profile = profile.cut(cyl(2.1, length, (0, 0, 0), Z))
+    profile.Placement = App.Placement(V(*center), App.Rotation(Z, direction))
+    add(parent, name, profile, black)
+
+
+def stepper(parent, name, face, direction, slim=False):
+    # Local +Z points out of the motor face. Reference drawings:
+    # https://www.omc-stepperonline.com/download/17HS15-1504S1.pdf
+    # https://www.omc-stepperonline.com/download/17HS08-1004S.pdf
+    motor = group(name, parent)
+    motor.Label = name + (" | 17HS08-1004S" if slim else " | 17HS15-1504S1")
+    depth, reach, cap = (20, 20, 5) if slim else (39, 24, 7)
+    half = 21 if slim else 21.15
+    rotation = App.Rotation(Z, direction)
+    if slim:
+        rotation = rotation.multiply(App.Rotation(Z, 90))
+    holes = [(a, b) for a in (-15.5, 15.5) for b in (-15.5, 15.5)]
+
+    def place(label, solid, color):
+        solid.Placement = App.Placement(V(*face), rotation).multiply(solid.Placement)
+        add(motor, name + label, solid, color)
+
+    def housing(r, z, thickness):
+        corner = r - 4.5
+        pts = [(r, corner), (corner, r), (-corner, r), (-r, corner),
+               (-r, -corner), (-corner, -r), (corner, -r), (r, -corner)]
+        wire = [V(x, y, z) for x, y in pts]
+        return Part.Face(Part.makePolygon(wire + wire[:1])).extrude(Z * thickness)
+
+    front = housing(half, -cap, cap).cut(cyl(4, cap, (0, 0, -cap), Z))
+    rear = housing(half, -depth, cap)
+    plate = rounded(box(-23, -23, 0, 46, 46, 4), 3.5, Z)
+    plate = plate.cut(cyl(11.25, 4, (0, 0, 0), Z))
+    for i, (x, y) in enumerate(holes):
+        front = front.cut(cyl(1.5, 2.5 if slim else 4.5, (x, y, 0), -Z))
+        rear = rear.cut(cyl(2.85, 1.8, (x, y, -depth), Z))
+        plate = plate.cut(cyl(1.7, 4, (x, y, 0), Z))
+        fastener(motor, name + "MountBolt" + str(i),
+                 tuple(V(*face) + rotation.multVec(V(x, y, 4))), direction, 2.7)
+        fastener(motor, name + "BackBolt" + str(i),
+                 tuple(V(*face) + rotation.multVec(V(x, y, -depth + 1.8))), -direction, 2.15)
+    place("FrontBell", front, steel)
+    place("RearBell", rear, steel)
+    place("MountPlate", plate, gunmetal)
+    place("Pilot22", ring(11, 4, 2, (0, 0, 0), Z), silver)
+    place("Seal", ring(4, 2.5, 2, (0, 0, 0), Z), rubber)
+    shaft = cyl(2.5, reach, (0, 0, 0), Z).cut(box(2, -3, 3.5, 2, 6, reach))
+    place("Dshaft5", shaft, silver)
+    place("RearHub", ring(7, 3, 0.7, (0, 0, -depth-0.7), Z), gunmetal)
+    # Divide the lamination stack into fine ribs for the exterior silhouette.
+    stack = depth - 2*cap
+    place("Core", housing(half-0.6, -depth+cap, stack), black)
+    bands = []
+    for i in range(stack):
+        z = -depth+cap+i+0.12
+        bands.append(housing(half-0.18, z, 0.76).cut(housing(half-0.6, z, 0.76)))
+    place("LaminationBands", Part.makeCompound(bands), iron)
+    place("Connector", box(-6, -half-3, -depth+1, 12, 3, 4), ivory)
+    for i, color in enumerate(cable_colors):
+        x = i*2.2-3.3
+        z = -depth+3
+        place("Lead"+str(i), tube([(x, -half-3, z), (x, -half-7, z),
+                                   (x+2, -half-13, z+3), (x+8, -half-16, z+14)], 0.77), color)
+
+
+def coupling(parent, name, start, direction, length, split):
+    # Stepped 8/5 mm bore. The two shafts stop 1 mm apart.
+    origin = V(*start)
+    sleeve = cyl(9, length, start, direction).cut(cyl(4, split, start, direction))
+    sleeve = sleeve.cut(Part.makeCylinder(2.5, length-split, origin+direction*split, direction))
+    for offset in (split-2, split, split+2):
+        sleeve = sleeve.cut(Part.makeCylinder(9.1, 0.65, origin+direction*offset, direction)
+                            .cut(Part.makeCylinder(7, 0.65, origin+direction*offset, direction)))
+    add(parent, name, sleeve, silver)
+    for i, offset in enumerate((3, length-3)):
+        side = -Y if direction == X else X
+        fastener(parent, name+"Clamp"+str(i), tuple(origin+direction*offset+side*9), side, 2.25)
+
+
+base = group("Base")
+cage = group("TorsoPitch")
+yoke = group("NeckPitch", cage)
+head = group("NeckRoll", yoke)
+
+# 240 × 200 × 38 folded-case envelope with USB-C, switch and status LED cutouts.
+shell = rounded(box(-120, -100, 0, 240, 200, 38), 4, Z).cut(box(-117, -97, 3, 234, 194, 35))
+shell = shell.cut(box(39, -101, 12, 10, 5, 4)).cut(box(61, -101, 9, 16, 5, 11))
+shell = xz_hole(shell, 85, 14.5, -101, 1.6, 5)
+add(base, "LowerHousing", shell, silver)
+lid = rounded(box(-120, -100, 38, 240, 200, 4), 4, Z)
+for x in (-108, 108):
+    for y in (-83, 83):
+        lid = lid.cut(cyl(2.75, 6, (x, y, 37), Z))
+add(base, "RemovableLid", lid, silver)
+add(base, "PowerRockerEnvelope", box(61.5, -101, 9.5, 15, 6, 10), black)
+
+# 20 mm profiles. Upper and lower rectangles share the corner posts.
+for ix, x in enumerate((-91, 91)):
+    for iy, y in enumerate((-68, 68)):
+        rail(cage, f"Upright{ix}{iy}", (x, y, 62), Z, 154)
+        for level, z in enumerate((62, 198)):
+            # Face corner plates with clearance holes on the profile centreline.
+            face = y - 13 if y < 0 else y + 10
+            corner = box(x - 9, face, z + 1, 18, 3, 17)
+            corner = xz_hole(corner, x, z + 9.5, face - 1, 2.75, 5)
+            add(cage, f"CornerPlate{ix}{iy}{level}", corner, silver)
+for i, z in enumerate((62, 196)):
+    for j, y in enumerate((-68, 68)):
+        rail(cage, f"CrossRail{i}{j}", (-81, y, z+10), X, 162)
+    for j, x in enumerate((-91, 91)):
+        rail(cage, f"SideRail{i}{j}", (x, -58, z+10), Y, 116)
+
+add(base, "UsbRecess", rounded(box(39.2, -100.1, 12.1, 9.6, 3, 3.8), 1.6, Y), lens)
+add(base, "UsbTongue", box(41, -100.5, 13.5, 6, 0.4, 0.8), silver)
+add(base, "PowerLED", cyl(1.5, 3.6, (85, -100.6, 14.5), Y), ivory)
+add(base, "RockerMark", box(68, -101.3, 15, 1, 0.3, 3), ivory)
+usb_rim = rounded(box(38.5, -100.6, 11.5, 11, 0.6, 5), 2.3, Y)
+add(base, "UsbBezel", usb_rim.cut(rounded(box(39, -101, 12, 10, 2, 4), 1.9, Y)), steel)
+add(base, "StatusBezel", ring(2.7, 1.6, 0.8, (85, -100.8, 14.5), Y), steel)
+add(base, "CableGland", cyl(6.5, 6, (120, -55, 17), X), black)
+add(base, "BarrelPlug", rounded(cyl(5.3, 18, (126, -55, 17), X), 1), rubber)
+for j in range(5):
+    add(base, "StrainRelief", ring(4.9-j*0.24, 3, 1.3, (144+2*j, -55, 17), X), black)
+add(base, "PowerCord", tube([(144,-55,17), (156,-55,17), (180,-40,6),
+                             (193,-9,1), (188,34,1), (154,103,1), (113,145,1)], 3), rubber)
+for x in (-108, 108):
+    for y in (-83, 83):
+        fastener(base, "LidBolt", (x, y, 42), Z, 3.6)
+        add(base, "IsolationFoot", cyl(8, 4, (x, y, -4), Z), rubber)
+for x in (-91, 91):
+    for y in (-81, 81):
+        for z in (71.5, 207.5):
+            fastener(cage, "CornerSocket", (x, y, z), -Y if y<0 else Y, 4)
+            sx = 1 if x>0 else -1
+            plate = box(101 if x>0 else -104, (59 if y>0 else -77), z-8, 3, 18, 16)
+            add(cage, "CornerReturn", yz_hole(plate, 68 if y>0 else -68, z, 100 if x>0 else -105, 2.7, 5), steel)
+            fastener(cage, "CornerSideSocket", (104*sx, 68 if y>0 else -68, z), X*sx, 4)
+
+for i, x in enumerate((-111, 103)):
+    support = yz_plate([(-21, 42), (21, 42), (19, 94), (11, 109), (-11, 109), (-19, 94)], x, 8)
+    add(base, f"TorsoBearingPlate{i}", yz_hole(support, 0, 91, x-1, 11, 10), steel)
+    add(base, f"TorsoBearing{i}", ring(11, 4, 8, (x, 0, 91), X), silver)
+    add(base, f"TorsoSeal{i}", ring(9, 6, 0.6, (x+8 if i else x-0.6, 0, 91), X), rubber)
+    for j, y in enumerate((-14, 14)):
+        fastener(base, f"FootBolt{i}{j}", (x+8 if i else x, y, 52), X if i else -X, 3.2)
+
+# The torso motor moves with the cage, walking around the fixed lower pulley.
+stepper(cage, "TorsoStepper", (96, 0, 155), X)
+add(base, "TorsoPivot", cyl(4, 232, (-111, 0, 91), X), silver)
+add(cage, "TorsoCrossSleeve", ring(10, 4.2, 186, (-93, 0, 91), X), gunmetal)
+for i, x in enumerate((-101, 93)):
+    rib = yz_plate([(-14, 82), (14, 82), (14, 115), (23, 132), (-23, 132), (-14, 115)], x, 8)
+    add(cage, f"DriveRiser{i}", yz_hole(rib, 0, 91, x-1, 4.2, 10), black)
+add(cage, "LeftPivotBrace", box(-101, -23, 132, 8, 46, 64), gunmetal)
+add(cage, "RightPivotBrace", box(96, -23, 178, 4, 46, 18), gunmetal)
+
+
+def pulley(parent, label, z, bore, radius, teeth):
+    add(parent, label+"Hub", ring(radius-0.55, bore, 8, (111.7, 0, z), X), steel)
+    tooth_blank = box(112.7, radius-0.6, z-0.4, 6, 0.65, 0.8)
+    tooth_profile = tooth_blank.common(ring(radius, radius-0.55, 6, (112.7, 0, z), X))
+    ribs = []
+    for i in range(teeth):
+        tooth = tooth_profile.copy()
+        tooth.rotate(V(0, 0, z), X, i*360/teeth)
+        ribs.append(tooth)
+    add(parent, label+"Teeth", Part.makeCompound(ribs), silver)
+    for i, x in enumerate((111.7, 119)):
+        add(parent, label+"Flange"+str(i), ring(radius+1.35, radius-0.55, 0.7, (x, 0, z), X), silver)
+
+
+pulley(base, "TorsoDriven", 91, 4, 60/pi, 60)
+pulley(cage, "TorsoPinion", 155, 2.5, 20/pi, 20)
+
+
+def belt_outline(radius, small):
+    # Common external tangents between the two pitch circles.
+    d = (radius-small)/64
+    k = (1-d*d)**0.5
+    a, b = V(112.7, radius*k, 91+radius*d), V(112.7, small*k, 155+small*d)
+    c, e = V(112.7, -b.y, b.z), V(112.7, -a.y, a.z)
+    wire = Part.Wire([Part.makeLine(a, b), Part.Arc(b, V(112.7, 0, 155+small), c).toShape(),
+                      Part.makeLine(c, e), Part.Arc(e, V(112.7, 0, 91-radius), a).toShape()])
+    return Part.Face(wire).extrude(X*6)
+
+
+add(cage, "PitchLineBelt", belt_outline(60/pi+1.15, 20/pi+1.15).cut(belt_outline(60/pi, 20/pi)), rubber)
+for i in range(6):
+    angle = i*pi/3
+    add(base, "PulleyFaceBolt", cyl(1.8, 0.7, (119.7, 13*cos(angle), 91+13*sin(angle)), X), gunmetal)
+add(base, "HubCollar", ring(8, 4, 2.6, (119.7, 0, 91), X), steel)
+add(base, "HubKeeper", cyl(3.9, 1.3, (121, 0, 91), X), silver)
+for i in range(3):
+    a = i*2*pi/3
+    add(cage, "PinionWitness", cyl(0.95, 0.3, (119.7, 4*cos(a), 155+4*sin(a)), X), brass)
+
+# Speaker mounts from the front. The cut-out and four clearance holes are separate.
+speaker = rounded(box(-54, -64, 89, 108, 4, 106), 9, Y)
+speaker = xz_hole(speaker, 0, 142, -65, 45, 6)
+for x in (-44, 44):
+    for z in (98, 186):
+        speaker = xz_hole(speaker, x, z, -65, 2.75, 6)
+        fastener(cage, "BaffleBolt", (x, -64, z), -Y, 3.8)
+add(cage, "SpeakerBaffle", speaker, gunmetal)
+add(cage, "SpeakerTrim", ring(51, 45, 5, (0, -69, 142), Y), black)
+add(cage, "SpeakerSurround", Part.makeTorus(40, 5, V(0, -67, 142), Y), rubber)
+cone = Part.makeCone(14, 36, 16, V(0, -51, 142), -Y)
+add(cage, "SpeakerCone", cone.cut(Part.makeCone(13, 35, 16, V(0, -51, 142), -Y)), iron)
+add(cage, "SpeakerDustCap", Part.makeSphere(14.5, V(0, -51, 142)), rubber)
+for x in (-44, 44):
+    for z in (87.5, 194.5):
+        add(cage, "BaffleTab", rounded(box(x-7,-60,z-8,14,2,16),2,Y), steel)
+for i in range(8):
+    a = (i+0.5)*pi/4
+    fastener(cage, "SpeakerStud", (48*cos(a), -69, 142+48*sin(a)), -Y, 1.8)
+for i in range(4):
+    add(cage, "SpeakerBasketTie", cyl(2, 24, (32*cos(i*pi/2), -60, 142+32*sin(i*pi/2)), Y), steel)
+add(cage, "SpeakerBasket", ring(35, 25, 4, (0,-36,142),Y), gunmetal)
+add(cage, "SpeakerMagnet", cyl(26, 13, (0,-32,142),Y), black)
+for radius in (21, 24, 27, 30, 33):
+    add(cage, "ConeRing", Part.makeTorus(radius, 0.38, V(0, -51-(radius-13)*16/22, 142), Y), black)
+for x in (-70, 70):
+    add(cage, "DriverPCB", box(x-7, -52, 96, 14, 2, 84), (0.05,0.29,0.19))
+    for z in (101, 174):
+        fastener(cage, "BoardPost", (x, -52, z), -Y, 1.7)
+    for i in range(12):
+        add(cage, "DriverHeader", box(x-6, -54, 108+4.6*i, 1.4, 2, 1.3), brass)
+    for i in range(4):
+        add(cage, "DriverChip", box(x-4, -55, 105+i*15, 8, 3, 9), black)
+    for j in range(3):
+        add(cage, "Harness", tube([(x+j*2, -53, 164), (x+j*2, -46, 182),
+                                    (x*0.70, -30+j*3, 190), (x*0.60, -42+j*3, 217)], 1.1), cable_colors[j])
+
+# Nest the roll stage on a short, bearing-supported pitch spindle.
+deck = rounded(box(-55, -71, 216, 110, 142, 5), 6, Z)
+for x in (-43, 43):
+    for y in (-64, 64):
+        deck = deck.cut(cyl(2.7, 5, (x, y, 216), Z))
+        fastener(cage, "DeckBolt", (x, y, 221), Z, 4)
+for x in (-40, 20):
+    deck = deck.cut(rounded(box(x, -52, 216, 20, 15, 5), 5, Z))
+add(cage, "SlottedNeckDeck", deck, gunmetal)
+stepper(cage, "PitchStepper", (32, 0, 246), -X)
+add(cage, "PitchMountFoot", box(28, -33, 221, 24, 66, 2), silver)
+add(cage, "PitchBearingFoot", box(-53, -35, 221, 11, 70, 3), steel)
+for x in (-47, 40):
+    for y in (-28, 28):
+        fastener(cage, "PitchAnchor", (x, y, 224 if x < 0 else 223), Z, 3.3)
+cheek = yz_plate([(-26, 221), (26, 221), (21, 246), (12, 261), (-12, 261), (-21, 246)], -42, 7)
+add(cage, "PitchBearingCheek", yz_hole(cheek, 0, 246, -43, 9, 9), steel)
+add(cage, "PitchBearing", ring(9, 4, 7, (-42, 0, 246), X), silver)
+add(yoke, "PitchShaft", cyl(4, 51, (-44, 0, 246), X), silver)
+coupling(yoke, "PitchCoupler", (0, 0, 246), X, 24, 8)
+add(yoke, "PitchHub", yz_hole(box(-29, -13, 236, 29, 26, 22), 0, 246, -30, 4, 31), gunmetal)
+add(yoke, "RollBridge", box(-29, -34, 258, 53, 78, 4), steel)
+stepper(yoke, "RollStepper", (0, 43, 285), -Y, True)
+front = xz_plate([(-23, 262), (23, 262), (19, 287), (11, 300), (-11, 300), (-19, 287)], -34, 6)
+add(yoke, "RollBearingCheek", xz_hole(front, 0, 285, -35, 9, 8), gunmetal)
+add(yoke, "RollBearing", ring(9, 4, 6, (0, -34, 285), Y), silver)
+add(yoke, "RollSeal", ring(7.5, 5, 1, (0, -35, 285), Y), rubber)
+add(head, "RollShaft", cyl(4, 58, (0, -36, 285), Y), silver)
+coupling(head, "RollCoupler", (0, 10, 285), Y, 23, 13)
+mount = box(-11, -25, 276, 22, 31, 36)
+add(head, "HeadRollMount", xz_hole(mount, 0, 285, -26, 4, 33), steel)
+for x in (-19, 19):
+    fastener(yoke, "RollFaceBolt", (x, -34, 266), -Y, 2.5)
+add(head, "RollFaceCap", ring(5.5, 2, 1.5, (0, -37.5, 285), Y), brass)
+for side in (-1, 1):
+    add(cage, "HarnessGrommet", ring(6, 4.6, 2, (30*side, -44, 221), Z), rubber)
+    for i in range(3):
+        x = 30*side + 2.6*(i-1)
+        add(cage, "NeckLoom", tube([(x, -44, 218), (x, -44, 229),
+            (side*(46+i*3), -42, 253), (side*(47+i*3), -24, 273),
+            (side*(40+i*3), 2, 281), (side*(36+i*3), 21, 288)], 1.23),
+            (iron, black, brass)[i])
+
+head = group("Skull", head)
+
+# Face built from flat side plates, standoffs, a fixed open jaw and removable lenses.
+for i, sign in enumerate((-1, 1)):
+    x = -58 if sign < 0 else 54
+    cheek = yz_plate([(-40, 325), (-22, 312), (24, 316), (42, 344), (30, 387), (-17, 385), (-42, 357)], x, 4)
+    for y, z in ((-29, 347), (18, 340), (24, 369), (-16, 374)):
+        cheek = yz_hole(cheek, y, z, x - 1, 2.65, 6)
+    add(head, f"SkullSidePlate{i}", cheek, gunmetal)
+    jaw = yz_plate([(-51, 294), (-34, 287), (16, 306), (24, 328), (13, 335), (-9, 315), (-48, 308)], x + (6 if sign < 0 else -6), 4)
+    for y, z in ((-38, 299), (12, 322)):
+        jaw = yz_hole(jaw, y, z, x + (5 if sign < 0 else -7), 2.65, 6)
+    slot = yz_plate([(-27, 298), (1, 309), (5, 316), (-27, 304)], x-8, 21)
+    add(head, f"JawLink{i}", jaw.cut(slot), black)
+    relief = [(-20, 333), (0, 331), (11, 341), (-5, 362), (-23, 359)]
+    skull = doc.getObject(f"SkullSidePlate{i}")
+    skull.Shape = skull.Shape.cut(yz_plate([(y,z+21) for y,z in relief], x-1, 6))
+for i, (y, z) in enumerate(((-34, 347), (26, 369), (12, 322), (-38, 299), (-13, 375))):
+    add(head, f"HeadStandoff{i}", cyl(3.8, 108, (-54, y, z), X), silver)
+add(head, "HeadLowerCrossPlate", box(-48, -27, 291, 96, 54, 5), gunmetal)
+add(head, "HeadUpperCrossPlate", box(-57, -28, 376, 114, 61, 5), black)
+
+for i, x in enumerate((-64, 6)):
+    outer = [(x-3, 363), (x+57, 362), (x+61, 358), (x+57, 339), (x+50, 331),
+             (x+40, 328), (x+17, 329), (x+9, 333), (x+2, 345)]
+    inner = [(x+3, 358), (x+54, 357), (x+56, 354), (x+52, 341), (x+46, 335),
+             (x+38, 333), (x+18, 334), (x+12, 338), (x+7, 347)]
+    if i == 1:
+        outer = [(70-px,pz) for px,pz in outer[::-1]]
+        inner = [(70-px,pz) for px,pz in inner[::-1]]
+    add(head, f"LensBezel{i}", rounded(xz_plate(outer, -55, 5), 3, Y).cut(rounded(xz_plate(inner, -56, 7), 2, Y)), black)
+    add(head, f"LensInsert{i}", rounded(xz_plate(inner, -54, 2), 2, Y), lens)
+    for stripe, z in enumerate((343, 349)):
+        start = -52 if i == 0 else 10
+        add(head, f"LedStrip{i}{stripe}", rounded(box(start, -54.5, z, 42, 0.5, 2.6), 1.2, Y), red)
+        pixels = [cyl(0.88, 0.18, (start+2+2*j, -54.68, z+1.3), Y) for j in range(20)]
+        add(head, "LensPixels", Part.makeCompound(pixels), red)
+    add(head, f"TempleArm{i}", box(-63 if i == 0 else 60, -50, 355, 3, 53, 5), black)
+add(head, "GlassesBridge", xz_plate([(-8, 358), (8, 358), (10, 353), (4, 352), (0, 354), (-4, 352), (-10, 353)], -53, 5), black)
+nose = xz_plate([(-7, 350), (7, 350), (16, 325), (0, 321), (-16, 325)], -50, 8)
+for x in (-6, 6):
+    nose = xz_hole(nose, x, 331, -51, 3, 10)
+add(head, "NoseBridge", nose, gunmetal)
+fastener(head, "NosePin", (0, -50, 341), -Y, 2.35)
+
+for i, z in enumerate((302, 319)):
+    add(head, f"GrillCarrier{i}", xz_plate([(-41, z + 1), (-33, z - 3), (33, z - 3), (41, z + 1), (37, z + 7), (-37, z + 7)], -47, 8), gunmetal)
+    for j in range(8):
+        x = (j - 3.5) * 9.0
+        tooth = xz_plate([(x - 4, z), (x - 3, z - 3), (x + 3, z - 3), (x + 4, z), (x + 4, z + 6), (x + 2.5, z + 8), (x - 2.5, z + 8), (x - 4, z + 6)], -56 + (j-3.5)**2 * 0.40, 7)
+        add(head, f"GoldTooth{i}{j}", rounded(tooth, 1.7), gold)
+        add(head, "GrillFacet", rounded(box(x-3, -56.5+(j-3.5)**2*0.4, z-1, 6, 0.6, 7), 1.8, Y), brass)
+
+crown_sections = ((83, 72, 380), (83, 72, 397), (71, 61, 427), (42, 36, 446), (6, 5, 452))
+cap = Part.makeLoft([ellipse_wire(rx, ry, 3, z) for rx, ry, z in crown_sections], True)
+lining = Part.makeLoft([ellipse_wire(rx-2, ry-2, 3, z-2) for rx, ry, z in crown_sections], True)
+cap_opening = xz_plate([(-34, 378), (34, 378), (34, 387), (26, 404), (14, 412), (-14, 412), (-26, 404), (-34, 387)], -80, 51)
+add(head, "ReverseCapCrown", cap.cut(lining).cut(cap_opening), black)
+brim = ellipse_disk(80, 51, 80, 380, 3).cut(ellipse_disk(81, 70, 3, 379, 5))
+add(head, "ReverseCapBrim", brim, black)
+# Recessed hardware, cheek struts and wiring looms.
+for side in (-1, 1):
+    # Paired cheek rails and the diagonal jaw tension link.
+    rail_x = 58 if side > 0 else -61
+    cheek_rail = yz_plate([(-40,328),(-12,324),(23,334),(23,341),(-12,331),(-40,335)],rail_x,3)
+    add(head, "CheekRail", cheek_rail, steel)
+    for y,z in ((-34,331),(-14,328),(4,332),(17,336)):
+        fastener(head, "RailRivet", (61*side,y,z), X*side, 2.45)
+    add(head, "JawTendon", tube([(side*52,-32,298),(side*53,-11,306),(side*52,10,319)],1.1), steel)
+    for y,z in ((-38,299),(12,322)):
+        add(head, "JawPivotRim", ring(6,4.5,1.6,(52*side,y,z),X*side), steel)
+    add(head, "JawStrut", tube([(side*19,-38,296),(side*33,-33,296),(side*48,-30,300)],3.5), gunmetal)
+    add(head, "BrowPost", tube([(side*43,-31,346),(side*50,-35,369),(side*56,-33,386)],2.6), steel)
+    for y,z in ((9,350),(26,350),(9,370),(26,370)):
+        fastener(head, "TempleStud", (74*side,y,z), X*side, 1.55)
+    for y, z in ((-29, 347), (18, 340), (24, 369), (-16, 374)):
+        fastener(head, "CheekBolt", (58*side, y, z), X*side)
+    for y, z in ((-38, 299), (12, 322)):
+        fastener(head, "JawBolt", (52*side, y, z), X*side)
+    add(head, "TempleCase", rounded(box(58 if side>0 else -73, 1, 345, 15, 31, 30), 2), steel)
+    for j in range(9):
+        add(head, "TempleFin", box(73 if side>0 else -74, 3+j*3, 348, 1, 1.7, 24), black)
+    for j in range(3):
+        add(head, "CheekLoom", tube([(side*(44+j*3), 20, 361), (side*(56+j*3), 39, 343),
+                                     (side*(54+j*3), 42, 317), (side*(34+j*3), 33, 289),
+                                     (side*(36+j*3), 21, 267)], 1.2), (black, brass, gunmetal)[j])
+    for y in (-19, 25):
+        add(head, "FacePillar", cyl(3, 45, (side*42, y, 331), Z), silver)
+    add(head, "LensRivet", rounded(box(side*60-2.6,-56.3,358.8,5.2,1.35,1.9),0.8,Y), silver)
+    add(head, "JawSpine", tube([(side*39, -41, 301), (side*47, -26, 304),
+                               (side*47, 14, 323)], 2.1), steel)
+add(head, "Chin", rounded(box(-28, -48, 283, 56, 21, 14), 3), black)
+for x in (-18, -9, 0, 9, 18):
+    add(head, "ChinGrille", box(x-2, -48.6, 287, 4, 0.6, 7), iron)
+# Removable visual prop at the left corner of the mouth.
+tip = V(-22, -52, 313)
+direction = V(-0.5, -0.81, -0.30)
+direction.normalize()
+for name, offset, length, color in (("Mouthpiece", 0, 13, brass), ("PaperTube", 13, 46, ivory),
+                                    ("TipRing", 59, 1.6, red), ("TipEnd", 60.6, 2.2, steel)):
+    add(head, name, Part.makeCylinder(3.25, length, tip+direction*offset, direction), color)
+
+# Cap stitching, covered button and perforated snap adjustment.
+strap = rounded(box(-37, -71, 383, 74, 3, 10), 1.4, Y)
+for j in range(8):
+    strap = xz_hole(strap, -28+j*8, 388, -72, 1.8, 5)
+add(head, "SnapStrap", strap, black)
+add(head, "CapButton", rounded(cyl(5.5, 3, (0, 3, 452), Z), 1), iron)
+cap_welt = ellipse_disk(83.6,72.6,3,380,2.2).cut(ellipse_disk(82,71,3,379,5)).cut(cap_opening)
+add(head, "CapWelt", cap_welt, iron)
+for side in (-1,1):
+    add(head, "CapStrapAnchor", rounded(box(side*34-4,-70,381,8,3,15),1.2,Y), black)
+    fastener(head, "StrapStud", (side*34,-71,388), -Y, 1.7)
+    add(head, "HatBracket", box(side*18-3,-49,375,6,6,19), steel)
+    fastener(head, "HatPivot", (side*18,-49,390), -Y, 2.1)
+for j in range(6):
+    a = (j+0.5)*pi/3
+    pts = [(rx*cos(a), 3+ry*sin(a), z) for rx,ry,z in crown_sections]
+    if j == 4:
+        pts = pts[2:]
+    add(head, "PanelSeam", tube(pts, 0.45), iron)
+    axis = V(cos(a), sin(a), 0.44)
+    add(head, "Eyelet", ring(2.4, 1.3, 1.3, (71*cos(a), 3+61*sin(a), 427), axis), gunmetal)
+
+# Visual chain and detachable pendant. CAD links are display geometry.
+links = []
+for side in (-1, 1):
+    add(cage, "ChainHook", Part.makeTorus(5.6, 1.9, V(side*49, -51, 226), Y), gold)
+    for i in range(23):
+        edge = min(1, i/6)
+        drop = max(0, (i-6)/16)
+        x = side*(49-9*edge-37*drop)
+        y = -51-40*edge
+        z = 229-5*edge-97*drop
+        normal = V(0, 0.2, -1) if i < 6 else V(0, 1, 0)
+        if i % 2:
+            normal = V(side, -0.24, -0.45)
+        links.append(Part.makeTorus(5.3, 1.78, V(x, y, z), normal))
+add(cage, "ChainLinks", Part.makeCompound(links), gold)
+
+
+def glyph(points, x):
+    return xz_plate([(x + px, 103 + pz) for px, pz in points], -94, 3)
+
+
+o = [(2, 0), (11, 0), (13, 2), (13, 16), (11, 18), (2, 18), (0, 16), (0, 2)]
+o_hole = [(4, 4), (9, 4), (9, 14), (4, 14)]
+b = [(0, 0), (11, 0), (13, 2), (13, 8), (11, 9), (13, 11), (13, 16), (11, 18), (0, 18)]
+m = [(0, 0), (4, 0), (4, 11), (7, 6), (10, 11), (10, 0), (14, 0), (14, 18), (10, 18), (7, 13), (4, 18), (0, 18)]
+letters = [glyph(b, -30), glyph(o, -15), glyph(o, 0), glyph(m, 15)]
+letters[0] = xz_hole(xz_hole(letters[0], -23, 108, -95, 2.0, 5), -23, 116, -95, 2.0, 5)
+for i, x in ((1, -15), (2, 0)):
+    hole = xz_plate([(x + px, 103 + pz) for px, pz in o_hole], -95, 5)
+    letters[i] = letters[i].cut(hole)
+add(cage, "BoomPendant", Part.makeCompound(letters), gold)
+add(cage, "PendantBail", ring(4, 2, 2, (0, -93, 124), Y), gold)
+
+doc.recompute()
+if App.GuiUp:
+    Gui.activeDocument().activeView().viewAxonometric()
+    Gui.activeDocument().activeView().fitAll()
+doc.saveAs(str(out / "NoBBY_V2.FCStd"))
+Import.export([base, cage], str(out / "NoBBY_V2.step"))
+print("NoBBY V2 solid assembly exported")
