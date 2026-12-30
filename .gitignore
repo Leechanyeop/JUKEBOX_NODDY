@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.FCBak
+*.FCStd1
+.env
+.env.*
+*.mp4
+*.mov
+*.webm
+jukebox-mk1-kit/viewer/*.png

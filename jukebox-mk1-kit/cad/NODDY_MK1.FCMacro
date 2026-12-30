@@ -1,0 +1,145 @@
+"""Build the NODDY MK1 motion layout in FreeCAD. All dimensions are in mm."""
+
+from pathlib import Path
+
+import FreeCAD as App
+import Import
+import Part
+
+
+output = Path(__file__).resolve().parent
+doc = App.newDocument("NoddyMK1")
+V = App.Vector
+x_axis, y_axis = V(1, 0, 0), V(0, 1, 0)
+dark = (0.22, 0.24, 0.27)
+metal = (0.73, 0.76, 0.80)
+servo = (0.20, 0.42, 0.68)
+red = (0.84, 0.14, 0.16)
+
+
+def box(x, y, z, width, depth, height):
+    return Part.makeBox(width, depth, height, V(x, y, z))
+
+
+def cylinder(radius, length, origin, axis):
+    return Part.makeCylinder(radius, length, V(*origin), axis)
+
+
+def part(group, name, shape, color=metal):
+    if not shape.isValid() or shape.Volume <= 0:
+        raise ValueError(f"Invalid solid: {name}")
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shape
+    group.addObject(obj)
+    if App.GuiUp:
+        obj.ViewObject.ShapeColor = color
+    return obj
+
+
+def bracket(x, y, z, width, depth, height, bore, axis):
+    block = box(x, y, z, width, depth, height)
+    return block.cut(cylinder(bore, max(width, depth) + 2, axis[0], axis[1]))
+
+
+def pose(shape, axes):
+    result = shape.copy()
+    for pivot, direction, angle in axes:
+        result.rotate(V(*pivot), direction, angle)
+    return result
+
+
+fixed = doc.addObject("App::Part", "FixedFrame")
+torso = doc.addObject("App::Part", "TorsoPitchStage")
+pitch = doc.addObject("App::Part", "NeckPitchStage")
+roll = doc.addObject("App::Part", "NeckRollStage")
+torso.addObject(pitch)
+pitch.addObject(roll)
+
+# The front is negative Y. Retain the kit's 240, 160, 300 and 200 cut lengths.
+part(fixed, "BasePlateEnvelope", box(-120, -100, 0, 240, 200, 6))
+for side, y in (("Front", -100), ("Rear", 80)):
+    part(fixed, side + "BaseRail", box(-120, y, 6, 240, 20, 20), dark)
+for side, x in (("Left", -120), ("Right", 100)):
+    part(fixed, side + "BaseRail", box(x, -80, 6, 20, 160, 20), dark)
+    # Recess the 300 mm uprights behind the moving upper assembly.
+    part(fixed, side + "Upright", box(x, 40, 26, 20, 20, 300), dark)
+
+torso_pivot = (0, 0, 112)
+neck_pitch_pivot = (0, 0, 329)
+neck_roll_pivot = (0, 0, 357)
+for side, x in (("Left", -119), ("Right", 101)):
+    part(fixed, side + "TorsoBearingBracket",
+         bracket(x, -16, 94, 18, 56, 36, 11, ((x - 1, 0, 112), x_axis)))
+    part(fixed, side + "TorsoBearingEnvelope",
+        cylinder(11, 18, (x, 0, 112), x_axis).cut(cylinder(4, 18, (x, 0, 112), x_axis)))
+part(fixed, "TorsoMotorEnvelope", box(-160, -16, 92, 38, 32, 40), servo)
+part(torso, "TorsoThroughShaft", cylinder(4, 244, (-122, 0, 112), x_axis))
+part(torso, "LowerTorsoCrossmember",
+     bracket(-101, -15, 97, 202, 30, 30, 4, ((-102, 0, 112), x_axis)), dark)
+for side, x in (("Left", -83), ("Right", 63)):
+    part(torso, side + "TorsoStile", box(x, -10, 127, 20, 20, 168), dark)
+for side, y in (("Front", -25), ("Rear", 5)):
+    part(torso, side + "ShoulderRail", box(-100, y, 295, 200, 20, 20), dark)
+
+part(torso, "NeckBasePlate", box(-50, -25, 315, 100, 50, 4))
+for side, x in (("Left", -48), ("Right", 39)):
+    part(torso, side + "PitchCheek",
+         bracket(x, -14, 319, 9, 28, 24, 6, ((x - 1, 0, 329), x_axis)))
+    part(torso, side + "PitchBushingEnvelope",
+         cylinder(6, 9, (x, 0, 329), x_axis).cut(cylinder(3, 9, (x, 0, 329), x_axis)))
+part(torso, "PitchMotorEnvelope", box(49, -12, 324, 25, 24, 14), servo)
+
+part(pitch, "PitchShaft", cylinder(3, 98, (-49, 0, 329), x_axis))
+part(pitch, "RollCradleBase",
+     bracket(-36, -14, 325, 72, 28, 11, 3, ((-37, 0, 329), x_axis))
+     .fuse(box(-36, -26, 332.5, 72, 52, 3.5)).removeSplitter())
+for side, y in (("Front", -26), ("Rear", 19)):
+    part(pitch, side + "RollCheek",
+         bracket(-13, y, 336, 26, 7, 34, 6, ((0, y - 1, 357), y_axis)))
+    part(pitch, side + "RollBushingEnvelope",
+         cylinder(6, 7, (0, y, 357), y_axis).cut(cylinder(3, 7, (0, y, 357), y_axis)))
+part(pitch, "RollMotorEnvelope", box(-12, 27, 349, 24, 24, 16), servo)
+
+part(roll, "RollShaft", cylinder(3, 54, (0, -27, 357), y_axis))
+part(roll, "HeadStem",
+     bracket(-9, -16, 350, 18, 32, 34, 3, ((0, -17, 357), y_axis)))
+part(roll, "HeadMountPlate", box(-45, -30, 384, 90, 60, 4))
+part(roll, "HeadEnvelope", box(-69, -46, 388, 138, 92, 111), dark)
+part(roll, "VisorEnvelope", box(-59, -50, 453, 118, 4, 14), red)
+
+doc.recompute()
+
+# Check the moving stages against nearby fixed structure in the intended poses.
+moving = torso.Group + pitch.Group + roll.Group
+stationary = [obj for obj in fixed.Group if obj.Name.endswith(("Upright", "BaseRail"))]
+
+
+def check_clearance(shape, name, obstacles, angles):
+    for obstacle in obstacles:
+        if obstacle.TypeId == "Part::Feature" and shape.common(obstacle.Shape).Volume > 0.01:
+            raise ValueError(f"Interference at {angles}: {name} / {obstacle.Name}")
+
+
+for body_angle, pitch_angle, roll_angle in ((0, 0, 0), (14, 23, 16), (14, 23, -16), (-5, -5, 16)):
+    angles = (body_angle, pitch_angle, roll_angle)
+    body_transform = [(torso_pivot, x_axis, body_angle)]
+    pitch_motion = [(neck_pitch_pivot, x_axis, pitch_angle)]
+    roll_motion = [(neck_roll_pivot, y_axis, roll_angle)]
+    for obj in moving:
+        if obj.TypeId != "Part::Feature":
+            continue
+        shape = obj.Shape
+        if obj in roll.Group:
+            shape = pose(shape, roll_motion)
+            check_clearance(shape, obj.Name, pitch.Group, angles)
+        if obj in pitch.Group or obj in roll.Group:
+            shape = pose(shape, pitch_motion)
+            check_clearance(shape, obj.Name, torso.Group, angles)
+        check_clearance(pose(shape, body_transform), obj.Name, stationary, angles)
+
+if App.GuiUp:
+    Gui.activeDocument().activeView().viewAxonometric()
+    Gui.activeDocument().activeView().fitAll()
+doc.saveAs(str(output / "NODDY_MK1.FCStd"))
+Import.export([fixed, torso], str(output / "NODDY_MK1.step"))
+print("NODDY CAD verified and exported")

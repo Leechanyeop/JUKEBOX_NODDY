@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "label": "NODDY VC · 손 거두기와 깊은 바운스",
+  "source": {
+    "file": "media-generation-noddy-vc-hard-hiphop-groove-0-23ba718f-c543-4520-8790-1eabb4ecc816.mp4",
+    "startSeconds": 3.5,
+    "endSeconds": 5.25,
+    "method": "프레임을 보고 손으로 작성한 관절 목표 각도. 1.75초 이후는 반복 재생을 위한 복귀 동작.",
+    "beatAlignment": "unverified"
+  },
+  "pendingReference": "https://www.youtube.com/watch?v=BunR_U-Up_s",
+  "frames": [
+    {"t": 0,    "neckPitch": 4,  "neckRoll": 5,  "torsoPitch": 3,  "armLift": 16, "elbowFlex": 20},
+    {"t": 0.25, "neckPitch": 7,  "neckRoll": 7,  "torsoPitch": 10, "armLift": 9,  "elbowFlex": 62},
+    {"t": 0.50, "neckPitch": 22, "neckRoll": 16, "torsoPitch": 14, "armLift": 5,  "elbowFlex": 41},
+    {"t": 0.75, "neckPitch": 7,  "neckRoll": 8,  "torsoPitch": 8,  "armLift": 2,  "elbowFlex": 24},
+    {"t": 1.00, "neckPitch": 5,  "neckRoll": 3,  "torsoPitch": 5,  "armLift": 2,  "elbowFlex": 15},
+    {"t": 1.25, "neckPitch": 12, "neckRoll": 3,  "torsoPitch": 4,  "armLift": 1,  "elbowFlex": 13},
+    {"t": 1.50, "neckPitch": 1,  "neckRoll": 0,  "torsoPitch": 3,  "armLift": 1,  "elbowFlex": 12},
+    {"t": 1.75, "neckPitch": 23, "neckRoll": 13, "torsoPitch": 13, "armLift": 1,  "elbowFlex": 12},
+    {"t": 2.05, "neckPitch": 10, "neckRoll": 7,  "torsoPitch": 8,  "armLift": 6,  "elbowFlex": 15},
+    {"t": 2.40, "neckPitch": 4,  "neckRoll": 5,  "torsoPitch": 3,  "armLift": 16, "elbowFlex": 20}
+  ]
+}
